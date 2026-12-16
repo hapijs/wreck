@@ -1739,6 +1739,42 @@ describe('read()', () => {
         expect(err.output.statusCode).to.equal(408);
     });
 
+    it('unpipes stream on timeout before draining remaining data', async () => {
+
+        const source = new Stream.Readable({ read: Hoek.ignore });
+        source.push('x');
+
+        const err = await expect(Wreck.read(source, { timeout: 50, maxBytes: 10 })).to.reject();
+        expect(err.output.statusCode).to.equal(408);
+        expect(source.listenerCount('data')).to.equal(0);
+
+        source.resume();
+        source.push('y'.repeat(100));
+        source.push(null);
+        await new Promise((resolve) => source.once('end', resolve));
+    });
+
+    it('destroys transform stream on timeout so drained data does not buffer', async () => {
+
+        const source = new Stream.Readable({ read: Hoek.ignore });
+        const decoder = Zlib.createGunzip();
+        source.pipe(decoder);
+
+        const compressed = Zlib.gzipSync(Buffer.alloc(64 * 1024, 'x'));
+        source.push(compressed.subarray(0, 10));
+
+        const err = await expect(Wreck.read(decoder, { timeout: 50, maxBytes: 10 })).to.reject();
+        expect(err.output.statusCode).to.equal(408);
+        expect(decoder.destroyed).to.be.true();
+        expect(decoder.listenerCount('data')).to.equal(0);
+
+        source.resume();
+        source.push(compressed.subarray(10));
+        source.push(null);
+        await new Promise((resolve) => source.once('end', resolve));
+        expect(decoder.writableLength).to.equal(0);
+    });
+
     it('errors when stream is too big', async (flags) => {
 
         const server = await internals.server();
