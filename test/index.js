@@ -720,6 +720,85 @@ describe('request()', () => {
         }
     });
 
+    it('resolves scheme-only redirection locations against the current url', async (flags) => {
+
+        let location;
+        const handler = (req, res) => {
+
+            if (req.url === '/') {
+                res.writeHead(302, { Location: location });
+                return res.end();
+            }
+
+            res.writeHead(200);
+            res.end(req.url);
+        };
+
+        const server = await internals.server(handler);
+        flags.onCleanup = () => server.close();
+        const url = `http://localhost:${server.address().port}/`;
+
+        location = 'http:';                                 // This location gives the same URL.
+        await expect(Wreck.get(url, { redirects: 1 })).to.reject('Maximum redirections reached');
+
+        location = 'http:/b';
+        const { payload } = await Wreck.get(url, { redirects: 1 });
+        expect(payload.toString()).to.equal('/b');
+    });
+
+    it('rejects when the redirected request cannot be created', async (flags) => {
+
+        const handler = (req, res) => {
+
+            res.writeHead(301, { Location: '/redirected' });
+            res.end();
+        };
+
+        const server = await internals.server(handler);
+        flags.onCleanup = () => server.close();
+
+        const beforeRedirect = (redirectMethod, statusCode, location, headers, redirectOptions, next) => {
+
+            redirectOptions.headers = { 'x-invalid': 'a\nb' };          // http.request() throws on this header value.
+            return next();
+        };
+
+        await expect(Wreck.request('get', `http://localhost:${server.address().port}`, { redirects: 1, beforeRedirect })).to.reject(/^Invalid redirect: Invalid character in header content/);
+    });
+
+    it('does not send credentials to another host through a location without an authority', async (flags) => {
+
+        let leaked = false;
+        const other = await internals.server((req, res) => {
+
+            leaked = true;
+            res.writeHead(200);
+            res.end('other');
+        });
+
+        const handler = (req, res) => {
+
+            if (req.url === '/') {
+                res.writeHead(302, { Location: `http:127.0.0.1:${other.address().port}/` });
+                return res.end();
+            }
+
+            res.writeHead(200);
+            res.end(req.headers.authorization);
+        };
+
+        const server = await internals.server(handler);
+        flags.onCleanup = () => {
+
+            server.close();
+            other.close();
+        };
+
+        const { payload } = await Wreck.get(`http://localhost:${server.address().port}/`, { redirects: 1, headers: { authorization: 'secret' } });
+        expect(leaked).to.be.false();
+        expect(payload.toString()).to.equal('secret');
+    });
+
     it('handles redirections with POST stream payload', async (flags) => {
 
         let gen = 0;
@@ -1690,6 +1769,36 @@ describe('read()', () => {
         await expect(promiseA).to.reject(Error, /Asynchronous stream error/);
     });
 
+    it('will handle stream payload errors after connection establishment', async (flags) => {
+
+        const server = await internals.server(() => { });
+        flags.onCleanup = () => server.close();
+
+        const stream = new Stream.PassThrough();
+        const promise = Wreck.request('post', `http://localhost:${server.address().port}`, { payload: stream });
+        promise.req.once('socket', (socket) => {
+
+            socket.once('connect', () => setImmediate(() => stream.emit('error', new Error('Late stream error'))));
+        });
+
+        await expect(promise).to.reject(Error, /Late stream error/);
+    });
+
+    it('will handle stream payload errors when redirects are enabled', async (flags) => {
+
+        const server = await internals.server(() => { });
+        flags.onCleanup = () => server.close();
+
+        const stream = new Stream.PassThrough();
+        const promise = Wreck.request('post', `http://localhost:${server.address().port}`, { payload: stream, redirects: 1 });
+        promise.req.once('socket', (socket) => {
+
+            socket.once('connect', () => setImmediate(() => stream.emit('error', new Error('Late stream error'))));
+        });
+
+        await expect(promise).to.reject(Error, /Late stream error/);
+    });
+
     it('will handle requests with payloads using re-used sockets', async (flags) => {
 
         const server = await internals.server('echo');
@@ -1737,6 +1846,115 @@ describe('read()', () => {
         const err = await expect(Wreck.read(new TestStream(), { timeout: 100 })).to.reject();
         expect(err).to.exist();
         expect(err.output.statusCode).to.equal(408);
+    });
+
+    it('stops reading a response that keeps streaming past the timeout', async (flags) => {
+
+        let closed = 0;
+        const handler = (req, res) => {
+
+            res.writeHead(200);
+            res.flushHeaders();                             // Send the headers now. The request timeout must not occur.
+            const interval = setInterval(() => res.write('x'.repeat(20)), 20);
+            res.once('close', () => {
+
+                clearInterval(interval);
+                ++closed;
+            });
+        };
+
+        const server = await internals.server(handler);
+        flags.onCleanup = () => server.close();
+
+        const url = `http://localhost:${server.address().port}`;
+
+        const err = await expect(Wreck.get(url, { timeout: 50, maxBytes: 100 })).to.reject();
+        expect(err.output.statusCode).to.equal(408);
+
+        await Hoek.wait(50);
+        expect(closed).to.equal(1);                         // Wreck.get() released the connection.
+
+        const res = await Wreck.request('get', url);
+        await expect(Wreck.read(res, { timeout: 50, maxBytes: 100 })).to.reject(/Request Time-out/);
+        await Hoek.wait(200);                               // If the read continues, the data is more than maxBytes after this time.
+        expect(closed).to.equal(1);                         // Wreck.read() does not destroy the stream of the caller.
+        res.destroy();
+    });
+
+    it('releases the socket of a response after a read timeout', async (flags) => {
+
+        const handler = (req, res) => {
+
+            if (req.url === '/slow') {
+                res.writeHead(200);
+                res.write('a');
+                return setTimeout(() => res.end('b'), 100);
+            }
+
+            res.end('second');
+        };
+
+        const server = await internals.server(handler);
+        const agent = new Http.Agent({ keepAlive: true, maxSockets: 1 });
+        flags.onCleanup = () => {
+
+            agent.destroy();
+            server.close();
+        };
+
+        let connections = 0;
+        server.on('connection', () => ++connections);
+
+        const url = `http://localhost:${server.address().port}`;
+        const res = await Wreck.request('get', `${url}/slow`, { agent });
+        await expect(Wreck.read(res, { timeout: 20, maxBytes: 1 })).to.reject(/Request Time-out/);
+
+        const { payload } = await Wreck.get(url, { agent });
+        expect(payload.toString()).to.equal('second');
+        expect(connections).to.equal(1);                                    // A paused response holds its socket until the server closes it, then the agent opens another.
+    });
+
+    it('lets the caller drain its stream after a read timeout', async () => {
+
+        const stream = new Stream.PassThrough();
+        stream.write('x');
+
+        await expect(Wreck.read(stream, { timeout: 50, maxBytes: 100 })).to.reject(/Request Time-out/);
+        expect(stream.destroyed).to.be.false();
+
+        // hapi drains the request after a payload timeout to send a 408 response
+
+        let drained = 0;
+        stream.on('data', (chunk) => {
+
+            drained += chunk.length;
+        });
+
+        stream.resume();                                    // unpipe() pauses the stream.
+        stream.end('x'.repeat(200));
+        await Events.once(stream, 'end');
+        expect(drained).to.equal(200);
+    });
+
+    it('lets the caller drain its stream after a gzip read timeout', async () => {
+
+        const stream = new Stream.PassThrough();
+        const gzipped = Zlib.gzipSync('x'.repeat(200));
+        stream.write(gzipped.slice(0, 10));
+
+        await expect(Wreck.read(stream, { timeout: 50, maxBytes: 100, gunzip: 'force' })).to.reject(/Request Time-out/);
+        expect(stream.destroyed).to.be.false();
+
+        let drained = 0;
+        stream.on('data', (chunk) => {
+
+            drained += chunk.length;
+        });
+
+        stream.resume();
+        stream.end(gzipped.slice(10));
+        await Events.once(stream, 'end');
+        expect(drained).to.equal(gzipped.length - 10);
     });
 
     it('errors when stream is too big', async (flags) => {
